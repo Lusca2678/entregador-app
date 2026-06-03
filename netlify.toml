@@ -1,0 +1,925 @@
+// =============================================
+//  ENTREGADOR - Controle de Ganhos
+//  Dados: localStorage (cache) + Supabase (nuvem)
+// =============================================
+
+// ── STATE ──
+let currentYear      = new Date().getFullYear();
+let currentMonth     = new Date().getMonth();
+let currentAnualYear = new Date().getFullYear();
+let selectedDay      = null;
+let shiftCounter     = 0;
+let syncTimer        = null;
+
+let data     = JSON.parse(localStorage.getItem('dt_data')     || '{}');
+let promos   = JSON.parse(localStorage.getItem('dt_promos')   || '[]');
+let gorjetas = JSON.parse(localStorage.getItem('dt_gorjetas') || '[]');
+let profile  = JSON.parse(localStorage.getItem('dt_profile')  || '{"name":"","vehicle":"moto","started_at":""}');
+let goals    = JSON.parse(localStorage.getItem('dt_goals')    || '{}');
+
+const today = new Date();
+
+// ── CONSTANTS ──
+const MONTH_NAMES = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+const MONTH_SHORT = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+const PLATFORM_COLORS = { ifood:'#ea1d2c', food99:'#ff6b35', uber:'#06c167', outro:'#a855f7' };
+const PLATFORM_NAMES  = { ifood:'iFood', food99:'99Food', uber:'Uber Eats', outro:'Outro' };
+
+// ── UTILS ──
+const fmt     = v => 'R$ ' + Number(v||0).toFixed(2).replace('.',',');
+const dateKey = (y,m,d) => `${y}-${String(m+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+
+// ── PERSISTÊNCIA ──
+function saveLocal() {
+  localStorage.setItem('dt_data',     JSON.stringify(data));
+  localStorage.setItem('dt_promos',   JSON.stringify(promos));
+  localStorage.setItem('dt_gorjetas', JSON.stringify(gorjetas));
+  localStorage.setItem('dt_profile',  JSON.stringify(profile));
+  localStorage.setItem('dt_goals',    JSON.stringify(goals));
+}
+
+function save() {
+  saveLocal();
+  // Debounce: aguarda 1,5s após a última alteração antes de enviar
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(pushToCloud, 1500);
+}
+
+async function pushToCloud() {
+  setSyncBadge('sync');
+  try {
+    const payload = { data, promos, gorjetas, profile, goals };
+    const res = await fetch('/api/db', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ payload })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    setSyncBadge('ok');
+  } catch (e) {
+    console.warn('Sync falhou (salvo localmente):', e.message);
+    setSyncBadge('error');
+  }
+}
+
+async function loadFromCloud() {
+  setSyncBadge('sync');
+  try {
+    const res = await fetch('/api/db');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const { payload } = await res.json();
+    if (!payload) { setSyncBadge('ok'); return false; }
+
+    // Nuvem é fonte de verdade — substitui dados locais
+    if (payload.data)     data     = payload.data;
+    if (payload.promos)   promos   = payload.promos;
+    if (payload.gorjetas) gorjetas = payload.gorjetas;
+    if (payload.profile)  profile  = payload.profile;
+    if (payload.goals)    goals    = payload.goals;
+    saveLocal();
+    setSyncBadge('ok');
+    return true;
+  } catch (e) {
+    console.warn('Carregamento cloud falhou, usando cache local:', e.message);
+    setSyncBadge('error');
+    return false;
+  }
+}
+
+// ── BADGE DE SINCRONIZAÇÃO ──
+function setSyncBadge(status) {
+  const el = document.getElementById('syncBadge');
+  if (!el) return;
+  const cfg = {
+    sync:  { text: '🔄 Sincronizando', color: 'var(--warning)' },
+    ok:    { text: '✓ Sincronizado',   color: 'var(--success)' },
+    error: { text: '⚠ Offline',        color: 'var(--text3)'   },
+  };
+  const s = cfg[status] || cfg.error;
+  el.textContent = s.text;
+  el.style.color = s.color;
+  if (status === 'ok') setTimeout(() => { el.textContent = ''; }, 3000);
+}
+
+// Helper: get goal for a specific year/month
+function getGoal(year, month) {
+  const key = `${year}-${String(month+1).padStart(2,'0')}`;
+  return goals[key] || 0;
+}
+
+// Helper: set goal for a specific year/month
+function setGoal(year, month, value) {
+  const key = `${year}-${String(month+1).padStart(2,'0')}`;
+  if (value > 0) goals[key] = value;
+  else delete goals[key];
+}
+
+// ── SHIFT TIME HELPERS ──
+// Convert "HH:MM" to minutes
+function timeToMin(t) {
+  if (!t) return 0;
+  const [h,m] = t.split(':').map(Number);
+  return h * 60 + m;
+}
+// Duration string from two "HH:MM" values
+function shiftDuration(start, end) {
+  if (!start || !end) return '';
+  let diff = timeToMin(end) - timeToMin(start);
+  if (diff < 0) diff += 24 * 60; // overnight
+  if (diff <= 0) return '';
+  const h = Math.floor(diff / 60);
+  const m = diff % 60;
+  return h > 0 ? (m > 0 ? `${h}h${m}min` : `${h}h`) : `${m}min`;
+}
+// Total worked minutes from shifts array
+function totalShiftMinutes(shifts) {
+  return (shifts || []).reduce((sum, s) => {
+    if (!s.start || !s.end) return sum;
+    let diff = timeToMin(s.end) - timeToMin(s.start);
+    if (diff < 0) diff += 24 * 60;
+    return sum + Math.max(0, diff);
+  }, 0);
+}
+function fmtMinutes(min) {
+  const h = Math.floor(min / 60), m = min % 60;
+  return h > 0 ? (m > 0 ? `${h}h ${m}min` : `${h}h`) : `${m}min`;
+}
+
+// ── MONTH TOTALS ──
+function getMonthTotals(year, month) {
+  const dim = new Date(year, month + 1, 0).getDate();
+  let totIf=0, tot99=0, totUb=0, daysIf=0, days99=0, daysUb=0, worked=0, totalMins=0;
+  for (let d = 1; d <= dim; d++) {
+    const day = data[dateKey(year, month, d)] || {};
+    if (day.ifood  > 0) { totIf += day.ifood;  daysIf++; }
+    if (day.food99 > 0) { tot99 += day.food99; days99++; }
+    if (day.uber   > 0) { totUb += day.uber;   daysUb++; }
+    if ((day.ifood||0)+(day.food99||0)+(day.uber||0) > 0) worked++;
+    totalMins += totalShiftMinutes(day.shifts);
+  }
+  const prefix = `${year}-${String(month+1).padStart(2,'0')}-`;
+  const monthPromos   = promos.filter(p => p.date.startsWith(prefix));
+  const monthGorjetas = gorjetas.filter(g => g.date.startsWith(prefix));
+  const promoIf  = monthPromos.filter(p=>p.platform==='ifood').reduce((s,p)=>s+p.value,0);
+  const promo99  = monthPromos.filter(p=>p.platform==='food99').reduce((s,p)=>s+p.value,0);
+  const promoUb  = monthPromos.filter(p=>p.platform==='uber').reduce((s,p)=>s+p.value,0);
+  const promoOut = monthPromos.filter(p=>p.platform==='outro').reduce((s,p)=>s+p.value,0);
+  const promoTotal   = promoIf + promo99 + promoUb + promoOut;
+  const gorjetaTotal = monthGorjetas.reduce((s,g)=>s+(g.value||0),0);
+  return { totIf, tot99, totUb, daysIf, days99, daysUb, worked, promoIf, promo99, promoUb, promoOut, promoTotal, monthPromos, gorjetaTotal, monthGorjetas, totalMins };
+}
+
+// ── VIEWS ──
+function switchView(v, btn) {
+  document.querySelectorAll('.view').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+  document.getElementById('view-' + v).classList.add('active');
+  if (btn) btn.classList.add('active');
+  document.getElementById('monthNav').style.display = (v === 'anual') ? 'none' : 'flex';
+  document.getElementById('yearNav').classList.toggle('visible', v === 'anual');
+  if (v === 'resumo')    renderResumo();
+  if (v === 'promocoes') renderPromosList();
+  if (v === 'gorjetas')  renderGorjetas();
+  if (v === 'anual')     { renderAnual(); return; }
+  updateStats(); // restores month data in stat cards when leaving anual tab
+}
+
+// ── MONTH / YEAR NAV ──
+function changeMonth(dir) {
+  currentMonth += dir;
+  if (currentMonth > 11) { currentMonth = 0; currentYear++; }
+  if (currentMonth <  0) { currentMonth = 11; currentYear--; }
+  loadGoalInput();
+  renderCalendar(); updateStats();
+}
+function changeAnualYear(dir) {
+  currentAnualYear += dir;
+  document.getElementById('yearLabel').textContent = currentAnualYear;
+  renderAnual();
+  updateStatsAnual(currentAnualYear);
+}
+
+// ── CALENDAR ──
+function renderCalendar() {
+  document.getElementById('monthLabel').textContent = `${MONTH_NAMES[currentMonth]} ${currentYear}`;
+  const grid = document.getElementById('calendarGrid');
+  grid.innerHTML = '';
+  const firstDay    = new Date(currentYear, currentMonth, 1).getDay();
+  const daysInMonth = new Date(currentYear, currentMonth + 1, 0).getDate();
+  const isCurMon    = currentYear === today.getFullYear() && currentMonth === today.getMonth();
+  const todayD  = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const wkStart = new Date(todayD); wkStart.setDate(todayD.getDate() - todayD.getDay());
+  const wkEnd   = new Date(wkStart); wkEnd.setDate(wkStart.getDate() + 6);
+
+  let maxDaily = 0;
+  for (let d = 1; d <= daysInMonth; d++) {
+    const day = data[dateKey(currentYear, currentMonth, d)] || {};
+    const t = (day.ifood||0)+(day.food99||0)+(day.uber||0);
+    if (t > maxDaily) maxDaily = t;
+  }
+
+  let workedCount = 0, goalMetCount = 0, daysLeft = 0, monthMins = 0;
+
+  for (let i = 0; i < firstDay; i++) {
+    const c = document.createElement('div'); c.className = 'day-cell empty'; grid.appendChild(c);
+  }
+
+  for (let d = 1; d <= daysInMonth; d++) {
+    const k   = dateKey(currentYear, currentMonth, d);
+    const day = data[k] || {};
+    const total   = (day.ifood||0)+(day.food99||0)+(day.uber||0);
+    const mins    = totalShiftMinutes(day.shifts);
+    const isToday = d === today.getDate() && isCurMon;
+    const goalMet = getGoal(currentYear, currentMonth) > 0 && total >= getGoal(currentYear, currentMonth);
+    const hasData = total > 0;
+    const cellDate = new Date(currentYear, currentMonth, d);
+    const inWeek   = isCurMon && cellDate >= wkStart && cellDate <= wkEnd;
+
+    if (hasData) workedCount++;
+    if (goalMet) goalMetCount++;
+    if (isCurMon && cellDate > todayD) daysLeft++;
+    monthMins += mins;
+
+    const cell = document.createElement('div');
+    cell.className = ['day-cell', isToday?'today':'', goalMet?'goal-met':hasData?'has-data':'', inWeek&&!isToday?'cur-week':''].filter(Boolean).join(' ');
+    cell.onclick = () => openModal(d);
+
+    const barPct = maxDaily > 0 ? Math.round((total/maxDaily)*100) : 0;
+
+    // Build platform rows
+    let platHTML = '';
+    if (day.ifood  > 0) platHTML += `<div class="day-platform"><span class="dot" style="background:var(--ifood)"></span><span class="val">${fmt(day.ifood)}</span></div>`;
+    if (day.food99 > 0) platHTML += `<div class="day-platform"><span class="dot" style="background:var(--food99)"></span><span class="val">${fmt(day.food99)}</span></div>`;
+    if (day.uber   > 0) platHTML += `<div class="day-platform"><span class="dot" style="background:var(--uber-accent)"></span><span class="val">${fmt(day.uber)}</span></div>`;
+
+    // Build shift pills
+    let shiftsHTML = '';
+    if ((day.shifts||[]).length > 0) {
+      shiftsHTML = '<div class="day-shifts">';
+      day.shifts.forEach(s => {
+        if (s.start && s.end) {
+          const dur   = shiftDuration(s.start, s.end);
+          const total = (s.ifood||0)+(s.food99||0)+(s.uber||0);
+          const valStr = total > 0 ? `<span style="color:var(--success);font-weight:700">${fmt(total)}</span>` : '';
+          shiftsHTML += `<div class="day-shift-pill"><span class="pill-time">${s.start}–${s.end}</span>${dur?`<span>${dur}</span>`:''}${valStr}</div>`;
+        }
+      });
+      shiftsHTML += '</div>';
+    }
+
+    cell.innerHTML = `
+      ${goalMet ? '<div class="day-goal-check">✓ meta</div>' : ''}
+      <div class="day-num">${d}</div>
+      <div class="day-card-body">
+        ${hasData ? `<div class="day-total-chip">${fmt(total)}</div>` : ''}
+        ${mins > 0 ? `<div class="day-hours-chip">⏱ ${fmtMinutes(mins)}</div>` : ''}
+        ${platHTML}
+        ${shiftsHTML}
+      </div>
+      <div class="day-total-bar"><div class="day-total-bar-fill" style="width:${barPct}%"></div></div>`;
+    grid.appendChild(cell);
+  }
+
+  document.getElementById('calWorked').textContent  = workedCount;
+  document.getElementById('calGoalMet').textContent = goalMetCount;
+  document.getElementById('calHours').textContent   = fmtMinutes(monthMins);
+  document.getElementById('calDaysLeft').textContent = isCurMon ? `${daysLeft} dia${daysLeft!==1?'s':''} restante${daysLeft!==1?'s':''}` : '';
+}
+
+// ── STATS ──
+function updateStats() {
+  const { totIf, tot99, totUb, daysIf, days99, daysUb, worked, promoTotal, gorjetaTotal } =
+    getMonthTotals(currentYear, currentMonth);
+  const delivery = totIf + tot99 + totUb;
+  const total    = delivery + promoTotal + gorjetaTotal;
+  const metaMes  = getGoal(currentYear, currentMonth) * 22;
+  const metaPct  = metaMes > 0 ? Math.min((total/metaMes)*100, 100) : 0;
+
+  document.getElementById('statIfood').textContent   = fmt(totIf);
+  document.getElementById('stat99food').textContent  = fmt(tot99);
+  document.getElementById('statUber').textContent    = fmt(totUb);
+  document.getElementById('statTotal').textContent   = fmt(total);
+  document.getElementById('statIfoodDays').textContent  = `${daysIf} dia${daysIf!==1?'s':''} com entradas`;
+  document.getElementById('stat99foodDays').textContent = `${days99} dia${days99!==1?'s':''} com entradas`;
+  document.getElementById('statUberDays').textContent   = `${daysUb} dia${daysUb!==1?'s':''} com entradas`;
+  document.getElementById('statTotalDays').textContent  = `${worked} dia${worked!==1?'s':''} com entradas`;
+
+  // Labels
+  document.getElementById('statIfoodLabel').textContent  = 'IFOOD';
+  document.getElementById('stat99foodLabel').textContent = '99FOOD';
+  document.getElementById('statUberLabel').textContent   = 'UBER EATS';
+  document.getElementById('statTotalLabel').textContent  = 'TOTAL DO MÊS';
+
+  const promoHint   = document.getElementById('statTotalPromo');
+  const gorjetaHint = document.getElementById('statTotalGorjeta');
+  promoHint.style.display   = promoTotal   > 0 ? 'block' : 'none';
+  gorjetaHint.style.display = gorjetaTotal > 0 ? 'block' : 'none';
+  if (promoTotal   > 0) promoHint.textContent   = `+ ${fmt(promoTotal)} em promoções`;
+  if (gorjetaTotal > 0) gorjetaHint.textContent = `+ ${fmt(gorjetaTotal)} em gorjetas`;
+
+  document.getElementById('statMetaBar').style.width = metaPct + '%';
+
+  const platTotal = delivery;
+  const pIf = platTotal>0?Math.round(totIf/platTotal*100):0;
+  const p99 = platTotal>0?Math.round(tot99/platTotal*100):0;
+  const pUb = platTotal>0?Math.round(totUb/platTotal*100):0;
+  document.getElementById('pctIfood').textContent  = pIf+'%';
+  document.getElementById('pct99food').textContent = p99+'%';
+  document.getElementById('pctUber').textContent   = pUb+'%';
+  document.getElementById('fillIfood').style.width  = pIf+'%';
+  document.getElementById('fill99food').style.width = p99+'%';
+  document.getElementById('fillUber').style.width   = pUb+'%';
+  renderBarChart();
+}
+
+function updateStatsAnual(yr) {
+  let yrIf=0, yr99=0, yrUb=0, yrWorked=0, yrPromoTotal=0, yrGorjetaTotal=0;
+  for (let m = 0; m < 12; m++) {
+    const t = getMonthTotals(yr, m);
+    yrIf += t.totIf; yr99 += t.tot99; yrUb += t.totUb;
+    yrWorked += t.worked;
+    yrPromoTotal   += t.promoTotal;
+    yrGorjetaTotal += t.gorjetaTotal;
+  }
+  const yrDelivery = yrIf + yr99 + yrUb;
+  const yrTotal    = yrDelivery + yrPromoTotal + yrGorjetaTotal;
+
+  document.getElementById('statIfood').textContent   = fmt(yrIf);
+  document.getElementById('stat99food').textContent  = fmt(yr99);
+  document.getElementById('statUber').textContent    = fmt(yrUb);
+  document.getElementById('statTotal').textContent   = fmt(yrTotal);
+  document.getElementById('statIfoodDays').textContent  = `Total iFood em ${yr}`;
+  document.getElementById('stat99foodDays').textContent = `Total 99Food em ${yr}`;
+  document.getElementById('statUberDays').textContent   = `Total Uber Eats em ${yr}`;
+  document.getElementById('statTotalDays').textContent  = `${yrWorked} dias trabalhados em ${yr}`;
+
+  // Update labels to show "year" context
+  document.getElementById('statIfoodLabel').textContent  = `IFOOD ${yr}`;
+  document.getElementById('stat99foodLabel').textContent = `99FOOD ${yr}`;
+  document.getElementById('statUberLabel').textContent   = `UBER EATS ${yr}`;
+  document.getElementById('statTotalLabel').textContent  = `TOTAL ${yr}`;
+
+  const promoHint   = document.getElementById('statTotalPromo');
+  const gorjetaHint = document.getElementById('statTotalGorjeta');
+  promoHint.style.display   = yrPromoTotal   > 0 ? 'block' : 'none';
+  gorjetaHint.style.display = yrGorjetaTotal > 0 ? 'block' : 'none';
+  if (yrPromoTotal   > 0) promoHint.textContent   = `+ ${fmt(yrPromoTotal)} em promoções`;
+  if (yrGorjetaTotal > 0) gorjetaHint.textContent = `+ ${fmt(yrGorjetaTotal)} em gorjetas`;
+
+  document.getElementById('statMetaBar').style.width = '0%';
+}
+
+// ── BAR CHART ──
+function renderBarChart() {
+  const chart  = document.getElementById('barChart');
+  const labels = document.getElementById('barLabels');
+  chart.innerHTML = labels.innerHTML = '';
+  const dim = new Date(currentYear, currentMonth + 1, 0).getDate();
+  let maxVal = 0;
+  const days = [];
+  for (let d = 1; d <= dim; d++) {
+    const day = data[dateKey(currentYear, currentMonth, d)] || {};
+    const t = (day.ifood||0)+(day.food99||0)+(day.uber||0);
+    days.push({d, day, t}); if (t > maxVal) maxVal = t;
+  }
+  if (maxVal === 0) maxVal = 1;
+  days.forEach(({d, day}) => {
+    const group = document.createElement('div'); group.className = 'bar-group';
+    const iH = Math.round(((day.ifood||0)/maxVal)*68);
+    const fH = Math.round(((day.food99||0)/maxVal)*68);
+    const uH = Math.round(((day.uber||0)/maxVal)*68);
+    if (iH>0) group.innerHTML += `<div class="bar ifood"  style="height:${iH}px"></div>`;
+    if (fH>0) group.innerHTML += `<div class="bar food99" style="height:${fH}px"></div>`;
+    if (uH>0) group.innerHTML += `<div class="bar uber"   style="height:${uH}px"></div>`;
+    if (!iH&&!fH&&!uH) group.innerHTML = `<div class="bar" style="height:1px;background:var(--border)"></div>`;
+    chart.appendChild(group);
+    const lbl = document.createElement('div'); lbl.className = 'bar-label'; lbl.textContent = d; labels.appendChild(lbl);
+  });
+}
+
+// ── GOAL ──
+function updateGoal() {
+  const value = parseFloat(document.getElementById('goalInput').value) || 0;
+  setGoal(currentYear, currentMonth, value);
+  document.getElementById('goalDisplay').textContent = fmt(value);
+  save(); renderCalendar(); updateStats();
+}
+
+// ═══════════════════════════════════════
+//  MODAL — SHIFT SYSTEM
+// ═══════════════════════════════════════
+
+function addShiftRow(shift) {
+  // Use Date.now() for new rows to avoid ID collisions with saved shifts
+  const idKey = shift ? Number(shift.id) : (Date.now() + Math.floor(Math.random()*1000));
+  const s     = shift?.start  || '';
+  const e     = shift?.end    || '';
+  const vIf   = shift?.ifood  ?? '';
+  const v99   = shift?.food99 ?? '';
+  const vUb   = shift?.uber   ?? '';
+  const dur   = shiftDuration(s, e);
+  const total = (shift?.ifood||0) + (shift?.food99||0) + (shift?.uber||0);
+
+  const row = document.createElement('div');
+  row.className = 'shift-row';
+  row.dataset.id = idKey;
+  row.innerHTML = `
+    <div class="shift-top">
+      <div class="shift-times">
+        <div class="shift-field">
+          <div class="shift-label">Início</div>
+          <input type="time" class="shift-start" value="${s}"
+                 oninput="updateShiftDuration(${idKey})" placeholder="08:00">
+        </div>
+        <div class="shift-arrow">→</div>
+        <div class="shift-field">
+          <div class="shift-label">Fim</div>
+          <input type="time" class="shift-end" value="${e}"
+                 oninput="updateShiftDuration(${idKey})" placeholder="14:00">
+        </div>
+        <div class="shift-field shift-dur-field">
+          <div class="shift-label">Duração</div>
+          <div class="shift-duration" id="shiftDur${idKey}">${dur || '—'}</div>
+        </div>
+      </div>
+      <div class="shift-top-right">
+        <div class="shift-total-badge ${total > 0 ? 'has-value' : ''}" id="shiftTotal${idKey}">${fmt(total)}</div>
+        <button class="btn-toggle-plats" onclick="toggleShiftPlats(${idKey})" title="Plataformas">
+          <span id="shiftPlatsIcon${idKey}">${total > 0 ? '▲' : '▼'}</span>
+        </button>
+        <button class="btn-remove-shift" onclick="removeShiftRow(${idKey})" title="Remover turno">✕</button>
+      </div>
+    </div>
+    <div class="shift-plats" id="shiftPlats${idKey}" style="display:${total > 0 ? 'flex' : 'none'}">
+      <div class="shift-plat-row">
+        <div class="shift-plat-badge"><span class="shift-plat-dot" style="background:var(--ifood)"></span>iFood</div>
+        <div class="currency-input" style="flex:1">
+          <span class="currency-prefix">R$</span>
+          <input type="number" class="shift-ifood" value="${vIf}" placeholder="0,00" min="0" step="0.01" oninput="updateShiftTotal(${idKey})">
+        </div>
+      </div>
+      <div class="shift-plat-row">
+        <div class="shift-plat-badge"><span class="shift-plat-dot" style="background:var(--food99)"></span>99Food</div>
+        <div class="currency-input" style="flex:1">
+          <span class="currency-prefix">R$</span>
+          <input type="number" class="shift-food99" value="${v99}" placeholder="0,00" min="0" step="0.01" oninput="updateShiftTotal(${idKey})">
+        </div>
+      </div>
+      <div class="shift-plat-row">
+        <div class="shift-plat-badge"><span class="shift-plat-dot" style="background:var(--uber-accent)"></span>Uber Eats</div>
+        <div class="currency-input" style="flex:1">
+          <span class="currency-prefix">R$</span>
+          <input type="number" class="shift-uber" value="${vUb}" placeholder="0,00" min="0" step="0.01" oninput="updateShiftTotal(${idKey})">
+        </div>
+      </div>
+    </div>
+  `;
+  document.getElementById('shiftsList').appendChild(row);
+  updateEmptyShifts();
+  if (!shift) row.querySelector('.shift-start').focus();
+}
+
+function toggleShiftPlats(idKey) {
+  const platsEl = document.getElementById('shiftPlats' + idKey);
+  const iconEl  = document.getElementById('shiftPlatsIcon' + idKey);
+  if (!platsEl) return;
+  const open = platsEl.style.display === 'none';
+  platsEl.style.display = open ? 'flex' : 'none';
+  iconEl.textContent    = open ? '▲' : '▼';
+}
+
+
+function updateShiftTotal(id) {
+  const row   = document.querySelector(`.shift-row[data-id="${id}"]`);
+  if (!row) return;
+  const vIf   = parseFloat(row.querySelector('.shift-ifood')?.value)  || 0;
+  const v99   = parseFloat(row.querySelector('.shift-food99')?.value) || 0;
+  const vUb   = parseFloat(row.querySelector('.shift-uber')?.value)   || 0;
+  const total = vIf + v99 + vUb;
+  const badge = document.getElementById('shiftTotal' + id);
+  if (badge) {
+    badge.textContent = fmt(total);
+    badge.classList.toggle('has-value', total > 0);
+  }
+  livePreview();
+}
+
+function updateShiftDuration(id) {
+  const row = document.querySelector(`.shift-row[data-id="${id}"]`);
+  if (!row) return;
+  const startEl = row.querySelector('.shift-start');
+  const endEl   = row.querySelector('.shift-end');
+  const dur = shiftDuration(startEl?.value, endEl?.value);
+  const durEl = document.getElementById('shiftDur' + id);
+  if (durEl) durEl.textContent = dur || '—';
+  livePreview();
+}
+
+function removeShiftRow(id) {
+  const row = document.querySelector(`.shift-row[data-id="${id}"]`);
+  if (row) row.remove();
+  updateEmptyShifts();
+  livePreview();
+}
+
+function updateEmptyShifts() {
+  const list = document.getElementById('shiftsList');
+  const existing = list.querySelector('.shifts-empty');
+  if (existing) existing.remove();
+  if (list.children.length === 0) {
+    list.innerHTML = `<div class="shifts-empty">Nenhum turno adicionado.<br>Clique em <strong>+ Adicionar turno</strong> para registrar seus horários.</div>`;
+  }
+}
+
+function getShiftsFromModal() {
+  const rows = document.querySelectorAll('.shift-row');
+  const shifts = [];
+  rows.forEach(row => {
+    const id     = Number(row.dataset.id);
+    const start  = row.querySelector('.shift-start')?.value  || '';
+    const end    = row.querySelector('.shift-end')?.value    || '';
+    const ifood  = parseFloat(row.querySelector('.shift-ifood')?.value)  || 0;
+    const food99 = parseFloat(row.querySelector('.shift-food99')?.value) || 0;
+    const uber   = parseFloat(row.querySelector('.shift-uber')?.value)   || 0;
+    const value  = ifood + food99 + uber;
+    shifts.push({ id, start, end, ifood, food99, uber, value });
+  });
+  return shifts;
+}
+
+function livePreview() {
+  const shifts = getShiftsFromModal();
+  const ifood  = shifts.reduce((s, sh) => s + (sh.ifood  || 0), 0);
+  const food99 = shifts.reduce((s, sh) => s + (sh.food99 || 0), 0);
+  const uber   = shifts.reduce((s, sh) => s + (sh.uber   || 0), 0);
+  const dayTotal = ifood + food99 + uber;
+  const mins     = totalShiftMinutes(shifts);
+
+  document.getElementById('modalDayTotal').textContent = fmt(dayTotal);
+  document.getElementById('modalDayHours').textContent = mins > 0 ? fmtMinutes(mins) : '—';
+
+  const metaEl = document.getElementById('modalDayMeta');
+  const g = getGoal(currentYear, currentMonth);
+  if (g > 0) {
+    if (dayTotal >= g) { metaEl.textContent = '✓ Meta!'; metaEl.style.color = 'var(--success)'; }
+    else { metaEl.textContent = `Faltam ${fmt(g - dayTotal)}`; metaEl.style.color = 'var(--text3)'; }
+  } else { metaEl.textContent = '—'; metaEl.style.color = 'var(--text3)'; }
+
+  if (!selectedDay) return;
+  const k    = dateKey(currentYear, currentMonth, selectedDay);
+  const prev = data[k] ? {...data[k]} : null;
+  data[k] = { ifood, food99, uber, shifts };
+  updateStats(); renderCalendar();
+  if (prev) data[k] = prev; else delete data[k];
+}
+
+// ── OPEN / CLOSE MODAL ──
+function openModal(day) {
+  selectedDay = day;
+  const k = dateKey(currentYear, currentMonth, day);
+  const d = data[k] || {};
+
+  document.getElementById('modalTitle').textContent = `Dia ${day} — Ganhos`;
+  document.getElementById('modalDate').textContent  = `${String(day).padStart(2,'0')} de ${MONTH_NAMES[currentMonth]} de ${currentYear}`;
+
+  const list = document.getElementById('shiftsList');
+  list.innerHTML = '';
+  shiftCounter = 0;
+  if ((d.shifts||[]).length > 0) {
+    d.shifts.forEach(s => addShiftRow(s));
+  } else {
+    updateEmptyShifts();
+  }
+  livePreview();
+  document.getElementById('modalOverlay').classList.add('open');
+}
+
+function closeModal() {
+  document.getElementById('modalOverlay').classList.remove('open');
+  selectedDay = null;
+  updateStats(); renderCalendar();
+}
+
+function closeModalIfOutside(e) {
+  if (e.target === document.getElementById('modalOverlay')) closeModal();
+}
+
+function clearDay() {
+  if (!selectedDay) return;
+  delete data[dateKey(currentYear, currentMonth, selectedDay)];
+  save(); closeModal();
+}
+
+function saveDay() {
+  if (!selectedDay) return;
+  const k      = dateKey(currentYear, currentMonth, selectedDay);
+  const shifts = getShiftsFromModal();
+  const ifood  = shifts.reduce((s, sh) => s + (sh.ifood  || 0), 0);
+  const food99 = shifts.reduce((s, sh) => s + (sh.food99 || 0), 0);
+  const uber   = shifts.reduce((s, sh) => s + (sh.uber   || 0), 0);
+
+  if (ifood === 0 && food99 === 0 && uber === 0 && shifts.length === 0) {
+    delete data[k];
+  } else {
+    data[k] = { ifood, food99, uber, shifts };
+  }
+  save(); renderCalendar(); updateStats(); closeModal();
+}
+
+// ═══════════════════════════════════════
+//  PROFILE
+// ═══════════════════════════════════════
+let selectedVehicle = profile.vehicle || 'moto';
+
+function openProfile() {
+  document.getElementById('profileNameInput').value    = profile.name    || '';
+  document.getElementById('profileStartedInput').value = profile.started_at || '';
+  selectedVehicle = profile.vehicle || 'moto';
+  document.getElementById('vMoto').classList.toggle('selected', selectedVehicle === 'moto');
+  document.getElementById('vBike').classList.toggle('selected', selectedVehicle === 'bike');
+  document.getElementById('profileOverlay').classList.add('open');
+}
+function closeProfile() {
+  document.getElementById('profileOverlay').classList.remove('open');
+}
+function closeProfileIfOutside(e) {
+  if (e.target === document.getElementById('profileOverlay')) closeProfile();
+}
+function selectVehicle(v) {
+  selectedVehicle = v;
+  document.getElementById('vMoto').classList.toggle('selected', v === 'moto');
+  document.getElementById('vBike').classList.toggle('selected', v === 'bike');
+}
+function saveProfile() {
+  const name       = document.getElementById('profileNameInput').value.trim();
+  const started_at = document.getElementById('profileStartedInput').value;
+  profile = { name: name || 'Entregador', vehicle: selectedVehicle, started_at };
+  save();
+  renderProfileChip();
+  closeProfile();
+}
+function renderProfileChip() {
+  const icon = profile.vehicle === 'bike' ? '🚲' : '🛵';
+  document.getElementById('profileVehicleIcon').textContent = icon;
+  document.getElementById('profileName').textContent = profile.name || 'Configurar perfil';
+  if (profile.started_at) {
+    const d = new Date(profile.started_at + 'T12:00:00');
+    const months = Math.max(0, Math.floor((Date.now() - d.getTime()) / (1000*60*60*24*30)));
+    document.getElementById('profileSub').textContent = `${icon} · ${months} ${months===1?'mês':'meses'} entregando`;
+  } else {
+    document.getElementById('profileSub').textContent = 'Clique para configurar';
+  }
+}
+
+// ═══════════════════════════════════════
+//  PROMOÇÕES
+// ═══════════════════════════════════════
+function addPromo() {
+  const name     = document.getElementById('promoName').value.trim();
+  const platform = document.getElementById('promoPlatform').value;
+  const value    = parseFloat(document.getElementById('promoValue').value);
+  const date     = document.getElementById('promoDate').value;
+  if (!name || isNaN(value) || value <= 0) { document.getElementById('promoName').focus(); return; }
+  promos.push({ id: Date.now(), name, platform, value, date: date || new Date().toISOString().split('T')[0] });
+  document.getElementById('promoName').value = '';
+  document.getElementById('promoValue').value = '';
+  save(); renderPromosList(); updateStats();
+}
+function deletePromo(id) {
+  promos = promos.filter(p => p.id !== id);
+  save(); renderPromosList(); updateStats();
+}
+function renderPromosList() {
+  const { promoIf, promo99, promoUb, promoOut, promoTotal } = getMonthTotals(currentYear, currentMonth);
+  document.getElementById('promoTotalBadge').textContent = fmt(promoTotal) + ' este mês';
+  document.getElementById('promoPlatIfood').textContent  = fmt(promoIf);
+  document.getElementById('promoPlatFood99').textContent = fmt(promo99);
+  document.getElementById('promoPlatUber').textContent   = fmt(promoUb);
+  document.getElementById('promoPlatOutro').textContent  = fmt(promoOut);
+  const list = document.getElementById('promosList');
+  list.innerHTML = '';
+  if (promos.length === 0) { list.innerHTML = `<div class="empty-state"><div class="icon">🎁</div>Nenhuma promoção ainda.</div>`; return; }
+  [...promos].sort((a,b)=>(b.date||'')>(a.date||'')?1:-1).forEach(p => {
+    const el = document.createElement('div'); el.className = 'promo-item';
+    const ds = p.date ? new Date(p.date+'T12:00:00').toLocaleDateString('pt-BR') : '—';
+    el.innerHTML = `<div class="promo-info"><div class="promo-item-title">${p.name}</div><div class="promo-item-meta"><span class="promo-platform-tag" style="color:${PLATFORM_COLORS[p.platform]}">${PLATFORM_NAMES[p.platform]}</span><span>${ds}</span></div></div><div class="promo-item-value">${fmt(p.value)}</div><button class="item-delete" onclick="deletePromo(${p.id})">✕</button>`;
+    list.appendChild(el);
+  });
+}
+
+// ═══════════════════════════════════════
+//  GORJETAS
+// ═══════════════════════════════════════
+function addGorjeta() {
+  const value = parseFloat(document.getElementById('gorjetaValue').value);
+  const desc  = document.getElementById('gorjetaDesc').value.trim();
+  const date  = document.getElementById('gorjetaDate').value;
+  if (isNaN(value) || value <= 0) { document.getElementById('gorjetaValue').focus(); return; }
+  gorjetas.push({ id: Date.now(), value, desc: desc || 'Gorjeta', date: date || new Date().toISOString().split('T')[0] });
+  document.getElementById('gorjetaValue').value = '';
+  document.getElementById('gorjetaDesc').value  = '';
+  save(); renderGorjetas(); updateStats();
+}
+function deleteGorjeta(id) {
+  gorjetas = gorjetas.filter(g => g.id !== id);
+  save(); renderGorjetas(); updateStats();
+}
+function renderGorjetas() {
+  const { gorjetaTotal, monthGorjetas } = getMonthTotals(currentYear, currentMonth);
+  document.getElementById('gorjetaTotalMes').textContent = fmt(gorjetaTotal);
+  document.getElementById('gorjetaQtdMes').textContent   = monthGorjetas.length;
+  const avg = monthGorjetas.length > 0 ? gorjetaTotal / monthGorjetas.length : 0;
+  document.getElementById('gorjetaMediaMes').textContent = fmt(avg);
+  const best = monthGorjetas.reduce((a,b)=>b.value>a.value?b:a,{value:0});
+  document.getElementById('gorjetaMaiorMes').textContent = best.value > 0 ? fmt(best.value) : '—';
+  document.getElementById('gorjetaBadge').textContent    = fmt(gorjetaTotal) + ' este mês';
+  const list = document.getElementById('gorjetasList');
+  list.innerHTML = '';
+  if (gorjetas.length === 0) { list.innerHTML = `<div class="empty-state"><div class="icon">💰</div>Nenhuma gorjeta ainda.</div>`; return; }
+  [...gorjetas].sort((a,b)=>(b.date||'')>(a.date||'')?1:-1).forEach(g => {
+    const el = document.createElement('div'); el.className = 'gorjeta-item';
+    const ds = g.date ? new Date(g.date+'T12:00:00').toLocaleDateString('pt-BR') : '—';
+    el.innerHTML = `<div class="gorjeta-info"><div class="gorjeta-item-title">${g.desc||'Gorjeta'}</div><div class="gorjeta-item-date">${ds}</div></div><div class="gorjeta-item-value">${fmt(g.value)}</div><button class="item-delete" onclick="deleteGorjeta(${g.id})">✕</button>`;
+    list.appendChild(el);
+  });
+}
+
+// ═══════════════════════════════════════
+//  RESUMO
+// ═══════════════════════════════════════
+function renderResumo() {
+  const dim = new Date(currentYear, currentMonth + 1, 0).getDate();
+  const { totIf, tot99, totUb, worked, promoIf, promo99, promoUb, promoOut, promoTotal, monthPromos, gorjetaTotal, monthGorjetas, totalMins } =
+    getMonthTotals(currentYear, currentMonth);
+  const delivery = totIf + tot99 + totUb;
+  const total    = delivery + promoTotal + gorjetaTotal;
+  const avg      = worked > 0 ? delivery / worked : 0;
+  let bestDay = 0, bestDayDate = '—';
+  for (let d = 1; d <= dim; d++) {
+    const day = data[dateKey(currentYear, currentMonth, d)] || {};
+    const t = (day.ifood||0)+(day.food99||0)+(day.uber||0);
+    if (t > bestDay) { bestDay = t; bestDayDate = `${d} de ${MONTH_NAMES[currentMonth]}`; }
+  }
+  document.getElementById('resumoTotal').textContent    = fmt(delivery);
+  document.getElementById('resumoSubTotal').textContent = `${worked} dias trabalhados`;
+  document.getElementById('resumoPromo').textContent    = fmt(promoTotal);
+  document.getElementById('resumoSubPromo').textContent = `${monthPromos.length} promoção(ões) este mês`;
+  document.getElementById('resumoGorjeta').textContent  = fmt(gorjetaTotal);
+  document.getElementById('resumoSubGorjeta').textContent = `${monthGorjetas.length} gorjeta${monthGorjetas.length!==1?'s':''} este mês`;
+  const avgG = monthGorjetas.length > 0 ? gorjetaTotal / monthGorjetas.length : 0;
+  document.getElementById('resumoAvgGorjeta').textContent = monthGorjetas.length > 0 ? `Média: ${fmt(avgG)} por gorjeta` : '';
+  document.getElementById('resumoBestDay').textContent   = fmt(bestDay);
+  document.getElementById('resumoBestDayDate').textContent = bestDayDate;
+  document.getElementById('resumoAvg').textContent       = fmt(avg);
+  document.getElementById('resumoHoras').textContent     = fmtMinutes(totalMins);
+  document.getElementById('resumoHorasSub').textContent  = `${worked} dias trabalhados no mês`;
+
+  const breakdown = document.getElementById('resumoPromoBreakdown');
+  if (promoTotal > 0) {
+    const rows = [{k:'ifood',n:'iFood',v:promoIf},{k:'food99',n:'99Food',v:promo99},{k:'uber',n:'Uber Eats',v:promoUb},{k:'outro',n:'Outro',v:promoOut}].filter(r=>r.v>0);
+    breakdown.innerHTML = rows.map(r=>`<div class="resumo-promo-row"><span class="resumo-promo-plat"><span style="width:8px;height:8px;border-radius:2px;background:${PLATFORM_COLORS[r.k]};display:inline-block"></span>${r.n}</span><span class="resumo-promo-val" style="color:${PLATFORM_COLORS[r.k]}">${fmt(r.v)}</span></div>`).join('');
+    breakdown.style.display = 'flex';
+  } else { breakdown.style.display = 'none'; }
+
+  const metaMes = getGoal(currentYear, currentMonth) * 22;
+  const metaPct = metaMes > 0 ? Math.min((total/metaMes)*100,100) : 0;
+  document.getElementById('resumoMetaMes').textContent = fmt(metaMes);
+  document.getElementById('fillMetaMes').style.width   = metaPct + '%';
+  document.getElementById('resumoMetaPct').textContent = metaPct.toFixed(1) + '% concluído';
+  document.getElementById('resumoMetaFalta').textContent = metaMes>0?(total>=metaMes?'🎉 Meta atingida!':`Faltam ${fmt(metaMes-total)}`):'';
+
+  const platDiv = document.getElementById('resumoPlatforms');
+  const plats = [{n:'iFood',v:totIf,c:'var(--ifood)'},{n:'99Food',v:tot99,c:'var(--food99)'},{n:'Uber Eats',v:totUb,c:'var(--uber-accent)'}];
+  platDiv.innerHTML = plats.map(p=>{const pct=delivery>0?Math.round(p.v/delivery*100):0;return`<div><div style="display:flex;justify-content:space-between;margin-bottom:5px;"><span style="font-size:13px;color:var(--text2);display:flex;align-items:center;gap:6px;"><span style="color:${p.c}">●</span>${p.n}</span><span style="font-family:'Nunito',sans-serif;font-weight:800;font-size:14px;">${fmt(p.v)} <span style="color:var(--text3);font-size:11px;font-weight:400;">(${pct}%)</span></span></div><div class="progress-bar" style="height:6px;"><div class="progress-fill" style="width:${pct}%;background:${p.c};border-radius:6px;"></div></div></div>`;}).join('');
+}
+
+// ═══════════════════════════════════════
+//  ANUAL
+// ═══════════════════════════════════════
+function renderAnual() {
+  const yr = currentAnualYear;
+  document.getElementById('yearLabel').textContent = yr;
+  updateStatsAnual(yr);
+  let grandDelivery=0,grandPromo=0,grandGorjeta=0,grandWorked=0,bestMonthVal=-1,bestMonthName='—';
+  const monthData=[];
+  let yrIf=0,yr99=0,yrUb=0,yrPromoIf=0,yrPromo99=0,yrPromoUb=0,yrGorjeta=0;
+  for (let m=0;m<12;m++) {
+    const t=getMonthTotals(yr,m);
+    const delivery=t.totIf+t.tot99+t.totUb,total=delivery+t.promoTotal+t.gorjetaTotal;
+    grandDelivery+=delivery;grandPromo+=t.promoTotal;grandGorjeta+=t.gorjetaTotal;grandWorked+=t.worked;
+    yrIf+=t.totIf;yr99+=t.tot99;yrUb+=t.totUb;
+    yrPromoIf+=t.promoIf;yrPromo99+=t.promo99;yrPromoUb+=t.promoUb;yrGorjeta+=t.gorjetaTotal;
+    if(total>bestMonthVal){bestMonthVal=total;bestMonthName=MONTH_NAMES[m];}
+    monthData.push({m,delivery,total,promoTotal:t.promoTotal,gorjetaTotal:t.gorjetaTotal,worked:t.worked,totIf:t.totIf,tot99:t.tot99,totUb:t.totUb});
+  }
+  const grandTotal=grandDelivery+grandPromo+grandGorjeta;
+  const avgPerMonth=monthData.filter(m=>m.delivery>0).length>0?grandDelivery/monthData.filter(m=>m.delivery>0).length:0;
+  document.getElementById('anualTotalVal').textContent=fmt(grandTotal);
+  document.getElementById('anualTotalSub').textContent=`${fmt(grandDelivery)} delivery · ${fmt(grandPromo)} promoções · ${fmt(grandGorjeta)} gorjetas`;
+  document.getElementById('anualPromoVal').textContent=fmt(grandPromo);
+  document.getElementById('anualPromoSub').textContent=`iF: ${fmt(yrPromoIf)} · 99: ${fmt(yrPromo99)} · UE: ${fmt(yrPromoUb)}`;
+  document.getElementById('anualGorjetaVal').textContent=fmt(yrGorjeta);
+  document.getElementById('anualGorjetaSub').textContent=`${gorjetas.filter(g=>(g.date||'').startsWith(yr+'-')).length} gorjetas no ano`;
+  document.getElementById('anualBestVal').textContent=bestMonthVal>0?fmt(bestMonthVal):'—';
+  document.getElementById('anualBestSub').textContent=bestMonthVal>0?bestMonthName:'sem dados';
+  document.getElementById('anualDaysVal').textContent=grandWorked;
+  document.getElementById('anualDaysSub').textContent=`≈ ${fmt(avgPerMonth)} / mês`;
+  document.getElementById('anualPlatIfVal').textContent=fmt(yrIf);document.getElementById('anualPlatIfPromo').textContent=`+ ${fmt(yrPromoIf)} promoções`;
+  document.getElementById('anualPlat99Val').textContent=fmt(yr99);document.getElementById('anualPlat99Promo').textContent=`+ ${fmt(yrPromo99)} promoções`;
+  document.getElementById('anualPlatUbVal').textContent=fmt(yrUb);document.getElementById('anualPlatUbPromo').textContent=`+ ${fmt(yrPromoUb)} promoções`;
+
+  const tbody=document.getElementById('anualMonthBody');tbody.innerHTML='';
+  const maxMonthTotal=Math.max(...monthData.map(m=>m.total),1);
+  monthData.forEach(m=>{
+    const isBest=m.total===bestMonthVal&&m.total>0;
+    const row=document.createElement('div');row.className='anual-month-row'+(isBest?' best-month':'');
+    row.innerHTML=`<div class="anual-month-name">${MONTH_SHORT[m.m]}${isBest?' ⭐':''}</div><div class="anual-month-val" style="color:var(--ifood)">${m.totIf>0?fmt(m.totIf):'—'}</div><div class="anual-month-val" style="color:var(--food99)">${m.tot99>0?fmt(m.tot99):'—'}</div><div class="anual-month-val" style="color:var(--uber-accent)">${m.totUb>0?fmt(m.totUb):'—'}</div><div class="anual-month-val" style="color:var(--promo)">${m.promoTotal>0?fmt(m.promoTotal):'—'}</div><div class="anual-month-val" style="color:var(--gorjeta)">${m.gorjetaTotal>0?fmt(m.gorjetaTotal):'—'}</div><div class="anual-month-val">${m.total>0?fmt(m.total):'—'}</div>`;
+    tbody.appendChild(row);
+  });
+  renderAnualChart(monthData,maxMonthTotal);
+}
+
+function renderAnualChart(monthData,maxVal) {
+  const container=document.getElementById('anualBarChart');container.innerHTML='';
+  const H=110;
+  monthData.forEach(m=>{
+    const col=document.createElement('div');col.className='anual-bar-col';
+    const stack=document.createElement('div');stack.className='anual-bar-stack';
+    [{cls:'gorjeta',v:m.gorjetaTotal},{cls:'promo',v:m.promoTotal},{cls:'uber',v:m.totUb},{cls:'food99',v:m.tot99},{cls:'ifood',v:m.totIf}].forEach(s=>{
+      if(s.v<=0)return;
+      const seg=document.createElement('div');seg.className='anual-bar-seg '+s.cls;
+      seg.style.height=Math.max(2,Math.round((s.v/maxVal)*H))+'px';seg.title=fmt(s.v);stack.appendChild(seg);
+    });
+    col.appendChild(stack);
+    const lbl=document.createElement('div');lbl.className='anual-bar-lbl';lbl.textContent=MONTH_SHORT[m.m];col.appendChild(lbl);
+    container.appendChild(col);
+  });
+}
+
+// ═══════════════════════════════════════
+//  EXPORT CSV
+// ═══════════════════════════════════════
+function exportCSV() {
+  const dim=new Date(currentYear,currentMonth+1,0).getDate();
+  const rows=[['Data','iFood','99Food','Uber Eats','Total','Horas Trabalhadas','Turnos']];
+  for(let d=1;d<=dim;d++){
+    const k=dateKey(currentYear,currentMonth,d),day=data[k]||{};
+    const ifood=day.ifood||0,food99=day.food99||0,uber=day.uber||0,total=ifood+food99+uber;
+    if(total>0||( day.shifts&&day.shifts.length>0)){
+      const mins=totalShiftMinutes(day.shifts);
+      const shiftsStr=(day.shifts||[]).filter(s=>s.start&&s.end).map(s=>`${s.start}-${s.end}`).join(' | ');
+      rows.push([`${String(d).padStart(2,'0')}/${String(currentMonth+1).padStart(2,'0')}/${currentYear}`,ifood.toFixed(2).replace('.',','),food99.toFixed(2).replace('.',','),uber.toFixed(2).replace('.',','),total.toFixed(2).replace('.',','),fmtMinutes(mins),shiftsStr]);
+    }
+  }
+  const prefix=`${currentYear}-${String(currentMonth+1).padStart(2,'0')}-`;
+  const mPromos=promos.filter(p=>p.date.startsWith(prefix));
+  if(mPromos.length){rows.push([]);rows.push(['Data','Promoção','Plataforma','Valor','','','']);mPromos.forEach(p=>{const ds=p.date?new Date(p.date+'T12:00:00').toLocaleDateString('pt-BR'):'—';rows.push([ds,p.name,PLATFORM_NAMES[p.platform],p.value.toFixed(2).replace('.',','),'','','']);});}
+  const mGorjetas=gorjetas.filter(g=>g.date.startsWith(prefix));
+  if(mGorjetas.length){rows.push([]);rows.push(['Data','Gorjeta','Valor','','','','']);mGorjetas.forEach(g=>{const ds=g.date?new Date(g.date+'T12:00:00').toLocaleDateString('pt-BR'):'—';rows.push([ds,g.desc||'Gorjeta',g.value.toFixed(2).replace('.',','),'','','','']);});}
+  const csv=rows.map(r=>r.join(';')).join('\n');
+  const blob=new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8;'});
+  const url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=url;a.download=`delivery_${MONTH_NAMES[currentMonth].toLowerCase()}_${currentYear}.csv`;a.click();URL.revokeObjectURL(url);
+}
+
+// ── LOAD GOAL INTO SIDEBAR INPUT ──
+function loadGoalInput() {
+  const g = getGoal(currentYear, currentMonth);
+  document.getElementById('goalInput').value = g > 0 ? g : '';
+  document.getElementById('goalDisplay').textContent = fmt(g);
+}
+
+// ═══════════════════════════════════════
+//  INIT
+// ═══════════════════════════════════════
+async function init() {
+  document.getElementById('promoDate').value   = new Date().toISOString().split('T')[0];
+  document.getElementById('gorjetaDate').value = new Date().toISOString().split('T')[0];
+  document.getElementById('yearLabel').textContent = currentAnualYear;
+
+  // Migrar meta antiga
+  const oldGoal = parseFloat(localStorage.getItem('dt_goal') || '0');
+  if (oldGoal > 0 && Object.keys(goals).length === 0) {
+    setGoal(currentYear, currentMonth, oldGoal);
+    localStorage.removeItem('dt_goal');
+  }
+
+  // 1. Renderiza imediatamente com cache local
+  loadGoalInput();
+  renderProfileChip();
+  renderCalendar();
+  updateStats();
+
+  // 2. Carrega da nuvem e atualiza se houver dados
+  const loaded = await loadFromCloud();
+  if (loaded) {
+    loadGoalInput();
+    renderProfileChip();
+    renderCalendar();
+    updateStats();
+  }
+
+  if (!profile.name) setTimeout(openProfile, 800);
+}
+
+init();
